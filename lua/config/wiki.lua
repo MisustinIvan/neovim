@@ -280,6 +280,116 @@ end
 ---@field path string note the todo was found in
 ---@field lnum integer line it sits on
 ---@field text string the todo itself, without the checkbox
+---@field title string the text without its deadline and priority
+---@field deadline integer|nil midnight of the day it is due, from a leading **date**
+---@field priority integer 0 to 3, the number of ! in a standalone !, !! or !!!
+
+---month abbreviations as %b writes them, so parsing follows the locale
+local month_numbers = {}
+for month = 1, 12 do
+	month_numbers[os.date('%b', os.time({ year = 2000, month = month, day = 1 })):lower()] = month
+end
+
+---a date written with date_format back to the midnight of that day, nil if
+---the text is not one; understands %Y %y %m %d %e %b %B
+---@param text string
+---@return integer|nil
+function Wiki:parse_date(text)
+	local order = {}
+	local pattern = '^' .. self.date_format:gsub('[%^%$%(%)%.%[%]%*%+%-%?]', '%%%0'):gsub('%%(%a)', function(spec)
+		if spec == 'Y' then
+			table.insert(order, 'year')
+			return '(%d%d%d%d)'
+		elseif spec == 'y' then
+			table.insert(order, 'short_year')
+			return '(%d%d)'
+		elseif spec == 'm' then
+			table.insert(order, 'month')
+			return '(%d%d?)'
+		elseif spec == 'd' or spec == 'e' then
+			table.insert(order, 'day')
+			return '%s*(%d%d?)'
+		elseif spec == 'b' or spec == 'B' then
+			table.insert(order, 'month_name')
+			return '(%a+)'
+		end
+	end) .. '$'
+
+	local captures = { vim.trim(text):match(pattern) }
+	if #captures ~= #order or #order == 0 then
+		return nil
+	end
+
+	local date = { hour = 0 }
+	for i, field in ipairs(order) do
+		local value = captures[i]
+		if field == 'month_name' then
+			date.month = month_numbers[value:sub(1, 3):lower()] or month_numbers[value:lower()]
+		elseif field == 'short_year' then
+			date.year = 2000 + tonumber(value)
+		else
+			date[field] = tonumber(value)
+		end
+	end
+
+	if not (date.year and date.month and date.day) then
+		return nil
+	end
+	return os.time(date)
+end
+
+---priority, deadline and the rest of a todo's text
+---@param text string
+---@return string title, integer|nil deadline, integer priority
+function Wiki:parse_todo(text)
+	local priority = 0
+	-- a standalone run of one to three !, so "done!" stays as it is
+	local rest = (' ' .. text .. ' '):gsub('%s(!!?!?)%f[%s]', function(bangs)
+		priority = math.max(priority, #bangs)
+		return ''
+	end)
+	rest = vim.trim(rest)
+
+	local deadline = nil
+	local date, after = rest:match('^%*%*(.-)%*%*%s*(.*)$')
+	if date then
+		deadline = self:parse_date(date)
+		if deadline then
+			rest = after
+		end
+	end
+
+	return rest, deadline, priority
+end
+
+local checkbox_pattern = '^(%s*[-*+]%s+%[.%]%s*)(.*)$'
+
+---cycles the priority of the todo under the cursor: none, !, !!, !!!, none
+function Wiki:cycle_priority()
+	local lnum = vim.api.nvim_win_get_cursor(0)[1]
+	local line = vim.api.nvim_get_current_line()
+	local box, text = line:match(checkbox_pattern)
+	if not box then
+		vim.notify('not on a todo', vim.log.levels.INFO)
+		return
+	end
+
+	local _, _, priority = self:parse_todo(text)
+	-- the text without the old priority, the deadline kept where it was
+	local rest = vim.trim(((' ' .. text .. ' '):gsub('%s!!?!?%f[%s]', '')))
+	local bangs = ('!'):rep((priority + 1) % 4)
+
+	if bangs ~= '' then
+		local date, after = rest:match('^(%*%*.-%*%*)%s*(.*)$')
+		if date and self:parse_date(date:sub(3, -3)) then
+			rest = vim.trim(date .. ' ' .. bangs .. ' ' .. after)
+		else
+			rest = vim.trim(bangs .. ' ' .. rest)
+		end
+	end
+
+	vim.api.nvim_buf_set_lines(0, lnum - 1, lnum, false, { box .. rest })
+end
 
 ---unchecked boxes under the todo heading of a single note
 ---@param path string
@@ -309,7 +419,15 @@ function Wiki:note_todos(path)
 		elseif level then
 			local box, text = line:match('^%s*[-*+]%s+%[(.)%]%s*(.*)$')
 			if box == ' ' and text ~= '' then
-				table.insert(todos, { path = path, lnum = lnum, text = text })
+				local title, deadline, priority = self:parse_todo(text)
+				table.insert(todos, {
+					path = path,
+					lnum = lnum,
+					text = text,
+					title = title,
+					deadline = deadline,
+					priority = priority,
+				})
 			end
 		end
 	end
@@ -652,6 +770,9 @@ vim.api.nvim_create_autocmd({ 'BufNewFile', 'BufWinEnter' }, {
 				vim.lsp.buf.hover()
 			end
 		end, { buffer = event.buf, silent = true, desc = 'follow the link under the cursor' })
+
+		vim.keymap.set('n', '<leader>dp', function() wiki:cycle_priority() end,
+			{ buffer = event.buf, silent = true, desc = 'cycle the priority of the todo: none, !, !!, !!!' })
 	end,
 })
 

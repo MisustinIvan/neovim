@@ -20,11 +20,20 @@ for name, link in pairs({
 	HomepageTodo = 'Normal',
 	HomepageTodoBold = '@markup.strong',
 	HomepageNote = 'Comment',
+	HomepagePriority1 = 'DiagnosticInfo',
+	HomepagePriority2 = 'DiagnosticWarn',
+	HomepagePriority3 = 'DiagnosticError',
+	HomepageOverdue = 'DiagnosticError',
+	HomepageDueSoon = 'DiagnosticWarn',
+	HomepageDue = 'Comment',
 	HomepageSelected = 'CursorLine',
 	HomepageMarker = 'Special',
 }) do
 	vim.api.nvim_set_hl(0, name, { link = link, default = true })
 end
+
+-- only underlined, the colour stays that of the todo text
+vim.api.nvim_set_hl(0, 'HomepageLink', { underline = true, default = true })
 
 local icon = {
 	wiki = vim.fn.nr2char(0xf02d), -- book
@@ -37,7 +46,7 @@ local icon = {
 }
 
 ---width of the menu and the todo list, the header is centered on its own
-local BLOCK_WIDTH = 56
+local BLOCK_WIDTH = 70
 
 ---three rows per letter, the figlet "future" font
 local glyphs = {
@@ -143,40 +152,98 @@ local function spread(left, right, fill)
 	return vim.list_extend(line, right)
 end
 
----a todo's text as segments, **bold** parts highlighted without the markers,
----cut down to at most max cells
+---a todo's text as segments: **bold** parts and [links](target) shown by
+---their text alone, highlighted, then cut down to at most max cells
 ---@param text string
 ---@param max integer
 ---@return homepage.segment[]
 local function todo_segments(text, max)
-	local segments = {}
-	local bold = false
-	local left = max
-	for part in (text .. '**'):gmatch('(.-)%*%*') do
-		if part ~= '' and left > 0 then
-			local cut = truncate(part, left)
-			left = left - width(cut)
-			if cut ~= part then
-				left = 0
+	---@type homepage.segment[]
+	local pieces = {}
+
+	local function add_plain(plain)
+		local bold = false
+		for part in (plain .. '**'):gmatch('(.-)%*%*') do
+			if part ~= '' then
+				table.insert(pieces, { part, bold and 'HomepageTodoBold' or 'HomepageTodo' })
 			end
-			table.insert(segments, { cut, bold and 'HomepageTodoBold' or 'HomepageTodo' })
+			bold = not bold
 		end
-		bold = not bold
+	end
+
+	local from = 1
+	while true do
+		local start, stop, label = text:find('%[([^%]]*)%]%([^%)]*%)', from)
+		if not start then
+			break
+		end
+		add_plain(text:sub(from, start - 1))
+		if label ~= '' then
+			table.insert(pieces, { label, 'HomepageLink' })
+		end
+		from = stop + 1
+	end
+	add_plain(text:sub(from))
+
+	local segments = {}
+	local left = max
+	for _, piece in ipairs(pieces) do
+		if left <= 0 then
+			break
+		end
+		local cut = truncate(piece[1], left)
+		left = cut == piece[1] and left - width(cut) or 0
+		table.insert(segments, { cut, piece[2] })
 	end
 	return segments
 end
 
----the diary's open todos, newest note first, in note order within one
+---midnight of today, deadlines are compared against it
+local function today()
+	local now = os.date('*t')
+	return os.time({ year = now.year, month = now.month, day = now.day, hour = 0 })
+end
+
+---the diary's open todos: those with a deadline first, nearest (so overdue)
+---first and the higher priority on a tie; then those without one by priority;
+---the newest note and note order break any remaining tie
 ---@return wiki.todo[]
 local function sorted_todos()
 	local todos = wikis.diary:todos()
 	table.sort(todos, function(a, b)
+		if (a.deadline == nil) ~= (b.deadline == nil) then
+			return a.deadline ~= nil
+		end
+		if a.deadline and a.deadline ~= b.deadline then
+			return a.deadline < b.deadline
+		end
+		if a.priority ~= b.priority then
+			return a.priority > b.priority
+		end
 		if a.path ~= b.path then
 			return a.path > b.path
 		end
 		return a.lnum < b.lnum
 	end)
 	return todos
+end
+
+---how far off a deadline is, and how loudly to say it
+---@param deadline integer
+---@return string label, string hl
+local function due_label(deadline)
+	-- rounded, a day with a DST change is not a whole 86400 seconds
+	local days = math.floor((deadline - today()) / 86400 + 0.5)
+	if days < 0 then
+		return ('%dd late'):format(-days), 'HomepageOverdue'
+	elseif days == 0 then
+		return 'today', 'HomepageOverdue'
+	elseif days == 1 then
+		return 'tomorrow', 'HomepageDueSoon'
+	elseif days <= 3 then
+		return ('in %dd'):format(days), 'HomepageDueSoon'
+	end
+	return ('in %dd'):format(days), 'HomepageDue'
 end
 
 ---@param buf integer
@@ -222,12 +289,34 @@ local function render(buf, win, list, todos)
 		in_block[#rows] = true
 		add({})
 
+		-- a column for the priority only when some todo has one
+		local priorities = false
+		for _, todo in ipairs(todos) do
+			priorities = priorities or todo.priority > 0
+		end
+
 		for i, todo in ipairs(todos) do
-			local note = vim.fn.fnamemodify(todo.path, ':t:r')
-			local room = BLOCK_WIDTH - width(icon.todo) - 2 - width(note) - 2
+			-- the deadline when there is one, otherwise the note it came from
+			local right, right_hl
+			if todo.deadline then
+				right, right_hl = due_label(todo.deadline)
+			else
+				right, right_hl = vim.fn.fnamemodify(todo.path, ':t:r'), 'HomepageNote'
+			end
+
 			local left = { { icon.todo, 'HomepageTodoIcon' }, { '  ' } }
-			vim.list_extend(left, todo_segments(todo.text, room))
-			add(spread(left, { { note, 'HomepageNote' } }, ' '))
+			if priorities then
+				local bangs = ('!'):rep(todo.priority)
+				table.insert(left, { bangs, todo.priority > 0 and 'HomepagePriority' .. todo.priority or nil })
+				table.insert(left, { (' '):rep(4 - #bangs) })
+			end
+
+			local used = 0
+			for _, seg in ipairs(left) do
+				used = used + width(seg[1])
+			end
+			vim.list_extend(left, todo_segments(todo.title, BLOCK_WIDTH - used - width(right) - 2))
+			add(spread(left, { { right, right_hl } }, ' '))
 			in_block[#rows] = true
 			todo_row[#rows] = i
 		end
